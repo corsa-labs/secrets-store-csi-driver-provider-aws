@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	secretsmanagertypes "github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -24,6 +25,7 @@ import (
 	"sigs.k8s.io/secrets-store-csi-driver/provider/v1alpha1"
 	"sigs.k8s.io/yaml"
 
+	"github.com/aws/secrets-store-csi-driver-provider-aws/credential_provider"
 	"github.com/aws/secrets-store-csi-driver-provider-aws/provider"
 )
 
@@ -118,10 +120,13 @@ func newServerWithMocks(tstData *testCase, driverWrites bool, podIdentityHttpTim
 		ssmBrReqErr = tstData.ssmBrReqErr
 	}
 
-	// Get the test attributes.
+	// Get the test attributes. tstData is nil for the tests that fail before
+	// Mount reads any attribute, so everything below goes through these locals.
 	attributes := map[string]string{}
+	testName := "<nil test case>"
 	if tstData != nil {
 		attributes = tstData.attributes
+		testName = tstData.testName
 	}
 	region := attributes["region"]
 	nodeName := attributes["nodeName"]
@@ -137,6 +142,15 @@ func newServerWithMocks(tstData *testCase, driverWrites bool, podIdentityHttpTim
 	}
 
 	factory := func(configs []aws.Config, regions []string) (factory *provider.SecretProviderFactory) {
+		// Mount must hand the factory assumed-role credentials exactly when
+		// assumeRoleArn is set; passing nil through getAwsConfigs would still
+		// compile and still parse, so check the configs themselves.
+		wantAssumeRole := attributes["assumeRoleArn"] != ""
+		for i, cfg := range configs {
+			if got := aws.IsCredentialsProvider(cfg.Credentials, &stscreds.AssumeRoleProvider{}); got != wantAssumeRole {
+				panic(fmt.Sprintf("%s: config %d (%s) has AssumeRoleProvider=%v, want %v", testName, i, regions[i], got, wantAssumeRole))
+			}
+		}
 		if len(region) == 0 {
 			region = nodeRegion
 		}
@@ -261,6 +275,11 @@ func buildMountReq(t *testing.T, dir string, tst testCase, curState []*v1alpha1.
 	usePodIdentity := tst.attributes["usePodIdentity"]
 	if len(usePodIdentity) > 0 {
 		attrMap["usePodIdentity"] = usePodIdentity
+	}
+
+	assumeRoleArn := tst.attributes["assumeRoleArn"]
+	if len(assumeRoleArn) > 0 {
+		attrMap["assumeRoleArn"] = assumeRoleArn
 	}
 
 	objs, err := yaml.Marshal(tst.mountObjs)
@@ -933,6 +952,82 @@ var mountTests []testCase = []testCase{
 		expSecrets: map[string]string{},
 		perms:      "420",
 	},
+	{ // Verify a valid assumeRoleArn still mounts.
+		testName: "Mount With Assume Role",
+		attributes: map[string]string{
+			"namespace": "fakeNS", "accName": "fakeSvcAcc", "podName": "fakePod",
+			"nodeName": "fakeNode", "region": "", "roleARN": "fakeRole",
+			"assumeRoleArn": "arn:aws:iam::123456789012:role/TargetRole",
+		},
+		mountObjs: []map[string]interface{}{
+			{"objectName": "TestSecret1", "objectType": "secretsmanager"},
+		},
+		ssmRsp: []*ssm.GetParametersOutput{},
+		gsvRsp: []*secretsmanager.GetSecretValueOutput{
+			{SecretString: aws.String("TestSecret1Value"), VersionId: aws.String("1")},
+		},
+		descRsp:    []*secretsmanager.DescribeSecretOutput{},
+		expErr:     "",
+		expSecrets: map[string]string{"TestSecret1": "TestSecret1Value"},
+		perms:      "420",
+	},
+	{ // Verify a valid assumeRoleArn also works with Pod Identity.
+		testName: "Mount With Assume Role Pod Identity",
+		attributes: map[string]string{
+			"namespace": "fakeNS", "accName": "fakeSvcAcc", "podName": "fakePod",
+			"nodeName": "fakeNode", "region": "", "usePodIdentity": "true",
+			"assumeRoleArn": "arn:aws:iam::123456789012:role/TargetRole",
+		},
+		mountObjs: []map[string]interface{}{
+			{"objectName": "TestSecret1", "objectType": "secretsmanager"},
+		},
+		ssmRsp: []*ssm.GetParametersOutput{},
+		gsvRsp: []*secretsmanager.GetSecretValueOutput{
+			{SecretString: aws.String("TestSecret1Value"), VersionId: aws.String("1")},
+		},
+		descRsp:    []*secretsmanager.DescribeSecretOutput{},
+		expErr:     "",
+		expSecrets: map[string]string{"TestSecret1": "TestSecret1Value"},
+		perms:      "420",
+	},
+	{ // Verify failure when assumeRoleArn is not an IAM role ARN.
+		testName: "Fail Assume Role Invalid Arn",
+		attributes: map[string]string{
+			"namespace": "fakeNS", "accName": "fakeSvcAcc", "podName": "fakePod",
+			"nodeName": "fakeNode", "region": "", "roleARN": "fakeRole",
+			"assumeRoleArn": "arn:aws:iam::123456789012:user/NotARole",
+		},
+		mountObjs: []map[string]interface{}{
+			{"objectName": "TestSecret1", "objectType": "secretsmanager"},
+		},
+		ssmRsp:     []*ssm.GetParametersOutput{},
+		gsvRsp:     []*secretsmanager.GetSecretValueOutput{},
+		descRsp:    []*secretsmanager.DescribeSecretOutput{},
+		expErr:     "invalid assumeRoleArn",
+		expSecrets: map[string]string{},
+		perms:      "420",
+	},
+	{ // A mount request without pod info (no namespace or service account) still mounts; the
+		// session name falls back to a default instead of a value STS would reject. Pod Identity
+		// with an explicit region is the one path where nothing else reads those attributes.
+		testName: "Mount With Assume Role Without Pod Info",
+		attributes: map[string]string{
+			"namespace": "", "accName": "", "podName": "fakePod",
+			"nodeName": "fakeNode", "region": "us-west-2", "usePodIdentity": "true",
+			"assumeRoleArn": "arn:aws:iam::123456789012:role/TargetRole",
+		},
+		mountObjs: []map[string]interface{}{
+			{"objectName": "TestSecret1", "objectType": "secretsmanager"},
+		},
+		ssmRsp: []*ssm.GetParametersOutput{},
+		gsvRsp: []*secretsmanager.GetSecretValueOutput{
+			{SecretString: aws.String("TestSecret1Value"), VersionId: aws.String("1")},
+		},
+		descRsp:    []*secretsmanager.DescribeSecretOutput{},
+		expErr:     "",
+		expSecrets: map[string]string{"TestSecret1": "TestSecret1Value"},
+		perms:      "420",
+	},
 	{ // Verify failure when there is an error in the descriptors
 		testName:   "Fail Descriptors",
 		attributes: stdAttributes,
@@ -1036,7 +1131,7 @@ var mountTests []testCase = []testCase{
 			{SecretString: aws.String("secret1"), VersionId: aws.String("1")},
 		},
 		descRsp:    []*secretsmanager.DescribeSecretOutput{},
-		expErr:     "(contains path separator)|(path can not contain)",
+		expErr:     "escapes mount directory",
 		expSecrets: map[string]string{},
 		perms:      "420",
 	},
@@ -1062,7 +1157,7 @@ var mountTests []testCase = []testCase{
 			{SecretString: aws.String("secret1"), VersionId: aws.String("1")},
 		},
 		descRsp:    []*secretsmanager.DescribeSecretOutput{},
-		expErr:     "(contains path separator)|(path can not contain)",
+		expErr:     "escapes mount directory",
 		expSecrets: map[string]string{},
 		perms:      "420",
 	},
@@ -2987,6 +3082,132 @@ func TestMountMaxRegionsExceeded(t *testing.T) {
 	_, err := svr.Mount(context.Background(), req)
 	if err != nil && strings.Contains(err.Error(), "Max number of region(s) exceeded") {
 		t.Fatal("Guard should not fire with 1 region")
+	}
+}
+
+// newSecretsManagerDescriptor returns the single SecretsManager descriptor
+// produced from a one-object mount spec under the given mountDir/translate.
+func newSecretsManagerDescriptor(t *testing.T, mountDir, translate string) *provider.SecretDescriptor {
+	t.Helper()
+	descriptors, err := provider.NewSecretDescriptorList(
+		mountDir, translate,
+		`- objectName: "arn:aws:secretsmanager:us-east-1:123456789012:secret:okAlias"
+  objectAlias: "okAlias"`,
+		[]string{"us-east-1"},
+	)
+	if err != nil {
+		t.Fatalf("failed to build descriptor: %v", err)
+	}
+	list := descriptors[provider.SecretsManager]
+	if len(list) != 1 {
+		t.Fatalf("expected exactly 1 SecretsManager descriptor, got %d", len(list))
+	}
+	return list[0]
+}
+
+// Uses ".." (no separator) so os.CreateTemp's own "pattern contains path
+// separator" rejection cannot mask whether writeFile's guard fired.
+func TestWriteFileRejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	d := newSecretsManagerDescriptor(t, dir, "False")
+	d.ObjectAlias = ".."
+
+	secret := &provider.SecretValue{
+		Value:      []byte("attacker-controlled"),
+		Descriptor: *d,
+	}
+
+	svr := &CSIDriverProviderServer{}
+	_, err := svr.writeFile(secret, 0644)
+	if err == nil {
+		t.Fatalf("expected writeFile to reject a traversing descriptor, got nil")
+	}
+	if !strings.Contains(err.Error(), "escapes mount directory") {
+		t.Fatalf("expected \"escapes mount directory\" error, got: %v", err)
+	}
+}
+
+// The driverWriteSecrets branch (which returns file contents instead of
+// writing to disk) must ALSO honor the traversal guard, since the file name
+// it emits will be used verbatim by the driver.
+func TestWriteFileRejectsTraversalInDriverWriteMode(t *testing.T) {
+	dir := t.TempDir()
+	d := newSecretsManagerDescriptor(t, dir, "False")
+	d.ObjectAlias = "../escape"
+
+	secret := &provider.SecretValue{
+		Value:      []byte("attacker-controlled"),
+		Descriptor: *d,
+	}
+
+	svr := &CSIDriverProviderServer{driverWriteSecrets: true}
+	_, err := svr.writeFile(secret, 0644)
+	if err == nil {
+		t.Fatalf("expected writeFile to reject a traversing descriptor in driverWriteSecrets mode, got nil")
+	}
+	if !strings.Contains(err.Error(), "escapes mount directory") {
+		t.Fatalf("expected \"escapes mount directory\" error, got: %v", err)
+	}
+}
+
+// writeFile must accept a normal in-directory descriptor so the guard is not
+// over-restrictive.
+func TestWriteFileAcceptsInsideDir(t *testing.T) {
+	dir := t.TempDir()
+	d := newSecretsManagerDescriptor(t, dir, "False")
+
+	secret := &provider.SecretValue{
+		Value:      []byte("payload"),
+		Descriptor: *d,
+	}
+
+	svr := &CSIDriverProviderServer{}
+	if _, err := svr.writeFile(secret, 0644); err != nil {
+		t.Fatalf("unexpected error writing a normal file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "okAlias")); err != nil {
+		t.Fatalf("expected okAlias to be written under %s: %v", dir, err)
+	}
+}
+
+// TestGetAwsConfigsAssumeRole verifies getAwsConfigs swaps in an STS AssumeRole
+// credential provider for every region only when assume role is configured.
+func TestGetAwsConfigsAssumeRole(t *testing.T) {
+	svr := &CSIDriverProviderServer{k8sClient: fake.NewClientset().CoreV1()}
+	regions := []string{"us-west-2", "us-east-1"}
+	assumeRole := &credential_provider.AssumeRoleConfig{
+		RoleArn:         "arn:aws:iam::123456789012:role/TargetRole",
+		RoleSessionName: "fakeNS@fakeSvcAcc",
+	}
+
+	for _, usePodIdentity := range []bool{false, true} {
+		t.Run(fmt.Sprintf("usePodIdentity=%t", usePodIdentity), func(t *testing.T) {
+			withAssume, err := svr.getAwsConfigs(context.Background(), regions, usePodIdentity, "", "arn:aws:iam::123456789012:role/BaseRole", "token", assumeRole)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(withAssume) != len(regions) {
+				t.Fatalf("expected %d configs, got %d", len(regions), len(withAssume))
+			}
+			for i, cfg := range withAssume {
+				if cfg.Region != regions[i] {
+					t.Errorf("config %d region = %q, want %q", i, cfg.Region, regions[i])
+				}
+				if !aws.IsCredentialsProvider(cfg.Credentials, &stscreds.AssumeRoleProvider{}) {
+					t.Errorf("config %d: expected AssumeRoleProvider credentials, got %T", i, cfg.Credentials)
+				}
+			}
+
+			without, err := svr.getAwsConfigs(context.Background(), regions, usePodIdentity, "", "arn:aws:iam::123456789012:role/BaseRole", "token", nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for i, cfg := range without {
+				if aws.IsCredentialsProvider(cfg.Credentials, &stscreds.AssumeRoleProvider{}) {
+					t.Errorf("config %d: AssumeRoleProvider must not be used when assume role is not configured", i)
+				}
+			}
+		})
 	}
 }
 

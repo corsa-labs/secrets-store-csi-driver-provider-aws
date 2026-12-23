@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+#
+# The Release workflow's steps against the private staging repo (<account>.dkr.ecr.<region>.amazonaws.com/<name>:
+# ascp in a real run, the practice repo in a practice run).
+# One command per call:
+#
+#   no-env-credentials  fails if AWS credentials, or a pointer to them, are in the job environment (they must only
+#                       come from step outputs)
+#   login               docker login to the registry
+#   logout              docker logout from the registry (a quiet success if there is nothing to log out of)
+#   check-build         checks the image the build pushed, then writes digest=<DIGEST> to $GITHUB_OUTPUT
+#
+# Inputs (environment):
+#   IMAGE_REPO          <account>.dkr.ecr.<region>.amazonaws.com/<name> (all but no-env-credentials); check-build
+#                       also checks <name> is the right one for PRACTICE
+#   AWS_REGION          must be the repo's region (login, check-build)
+#   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries (login, check-build)
+#   PRACTICE, DIGEST, TESTING_TAG, VERSION, ROOTFS, GITHUB_OUTPUT   (check-build)
+#
+# A practice image and a real release must never share a digest, so a practice image can never be taken for a
+# release. Build labels already make that impossible; check-build also refuses a digest that carries a tag of the
+# other mode.
+#
+# The platform check (check_platforms), no-env-credentials, the input checks and the shared patterns come from
+# registry-lib.sh; publish-image.sh uses the same no-env-credentials and input checks.
+#
+# No credentials are written or printed. Bash 3.2 compatible: `set -e` is off inside functions called from `if`,
+# `||` or `&&`, so every command's exit status is tested by hand.
+
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=registry-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
+
+readonly RELEASE_TAG_RE='^[0-9]+\.[0-9]+\.[0-9]+(-testing)?$'
+readonly BINARY=bin/secrets-store-csi-driver-provider-aws
+readonly MODULE=github.com/aws/secrets-store-csi-driver-provider-aws
+readonly INDEX_TYPES="application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.list.v2+json"
+
+ok() { echo "✔ $*"; }
+fail() {
+	echo "✘ $*"
+	exit 1
+}
+
+work_dir=""
+cleanup() {
+	if [[ -n "$work_dir" ]]; then
+		rm -rf "$work_dir"
+	fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+make_work_dir() {
+	work_dir=$(mktemp -d "${TMPDIR:-/tmp}/staging-image.XXXXXX") || fail "could not create a temp directory"
+}
+
+sha256_of() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{ print $1 }'
+	else
+		shasum -a 256 "$1" | awk '{ print $1 }'
+	fi
+}
+
+# --- inputs ------------------------------------------------------------------------------------------------------
+
+# Sets registry_id, registry, region and repo_name from IMAGE_REPO. With "check-region", AWS_REGION must match.
+parse_repo() {
+	require IMAGE_REPO
+	if [[ ! "$IMAGE_REPO" =~ $REGISTRY_STAGING_REPO_RE ]]; then
+		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/<name>"
+	fi
+	registry_id=${BASH_REMATCH[1]}
+	region=${BASH_REMATCH[2]}
+	repo_name=${IMAGE_REPO##*/}
+	registry=${IMAGE_REPO%/*}
+	if [[ "${1:-}" == check-region ]]; then
+		require AWS_REGION
+		if [[ "$AWS_REGION" != "$region" ]]; then
+			fail "AWS_REGION $(printf '%q' "$AWS_REGION") is not the repo's region ($region)"
+		fi
+	fi
+}
+
+require_practice() {
+	require PRACTICE
+	if [[ "$PRACTICE" != true && "$PRACTICE" != false ]]; then
+		fail "PRACTICE must be true or false, not $(printf '%q' "$PRACTICE")"
+	fi
+}
+
+# --- AWS calls ---------------------------------------------------------------------------------------------------
+
+# ecr <operation> <args>... : runs one ECR call on the staging repo. Its output goes to $work_dir/out and its
+# errors to $work_dir/err. Returns the CLI's exit status.
+ecr() {
+	local operation=$1 rc=0
+	shift
+	# shellcheck disable=SC2086 # AWS_TIMEOUTS is split into its flags on purpose
+	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$repo_name" --region "$region" "$@" \
+		--output json $AWS_TIMEOUTS >"$work_dir/out" 2>"$work_dir/err" || rc=$?
+	return "$rc"
+}
+
+# Sets tags_file to the tags on DIGEST, one per line.
+read_digest_tags() {
+	local rc=0
+	ecr describe-images --image-ids "imageDigest=$DIGEST" || rc=$?
+	if ((rc != 0)); then
+		show_error
+		fail "could not read the tags of $DIGEST (exit $rc)"
+	fi
+	tags_file="$work_dir/tags"
+	if ! jq -r '
+		if (.imageDetails | length) != 1 then error("expected 1 image") else . end
+		| .imageDetails[0].imageTags // [] | .[]
+	' "$work_dir/out" >"$tags_file"; then
+		fail "could not read the tags of $DIGEST (unexpected reply)"
+	fi
+}
+
+# The digest carries TESTING_TAG, the tag this run's build pushed.
+check_testing_tag() {
+	local tag found=0
+	while IFS= read -r tag; do
+		if [[ "$tag" == "$TESTING_TAG" ]]; then
+			found=1
+		fi
+	done <"$tags_file"
+	if ((found == 0)); then
+		fail "$DIGEST doesn't carry the tag $TESTING_TAG (tags: $(tr '\n' ' ' <"$tags_file"))"
+	fi
+	ok "$DIGEST carries $TESTING_TAG"
+}
+
+# A practice image never carries a release tag (X.Y.Z or X.Y.Z-testing), and a real one never carries a
+# rehearsal-* tag.
+check_mode_separation() {
+	local tag bad="" remove
+	while IFS= read -r tag; do
+		if [[ "$PRACTICE" == true && "$tag" =~ $RELEASE_TAG_RE ]]; then
+			bad=$tag
+		elif [[ "$PRACTICE" == false && "$tag" == rehearsal-* ]]; then
+			bad=$tag
+		fi
+		if [[ -n "$bad" ]]; then
+			# Always remove the practice tag, never a release tag: a real run can move a release tag to the real
+			# image at any time, and it's that image's only tag, so deleting it would delete the image. This run's
+			# practice tag only moves on a re-run of this run.
+			remove=$bad
+			if [[ "$PRACTICE" == true ]]; then
+				remove=$TESTING_TAG
+			fi
+			echo "  First check that $remove is still on $DIGEST (a re-run can move it). Then an admin can remove it with:" >&2
+			echo "  aws ecr batch-delete-image --registry-id $registry_id --repository-name $repo_name --region $region --image-ids imageTag=$remove" >&2
+			if [[ "$PRACTICE" == true ]]; then
+				fail "practice run, but $DIGEST already has the release tag $bad"
+			fi
+			fail "real run, but $DIGEST already has the practice tag $bad"
+		fi
+	done <"$tags_file"
+	ok "$DIGEST has no tags of the other mode"
+}
+
+# Writes DIGEST's manifest, byte for byte, to $work_dir/manifest and sets media_type. Fails unless its sha256 is
+# the digest and it is an image index.
+read_manifest() {
+	local rc=0 hash json_type
+	ecr batch-get-image --image-ids "imageDigest=$DIGEST" || rc=$?
+	if ((rc != 0)); then
+		show_error
+		fail "could not read the manifest of $DIGEST (exit $rc)"
+	fi
+	if ! jq -e '(.failures // []) | length == 0' "$work_dir/out" >/dev/null; then
+		jq -c '.failures' "$work_dir/out" >&2 || true
+		fail "could not read the manifest of $DIGEST (the reply lists failures)"
+	fi
+	if ! jq -e '(.images | length) == 1 and (.images[0].imageManifest | type) == "string"' "$work_dir/out" \
+		>/dev/null; then
+		fail "could not read the manifest of $DIGEST (expected exactly 1 image with a manifest)"
+	fi
+	if ! jq -j '.images[0].imageManifest' "$work_dir/out" >"$work_dir/manifest"; then
+		fail "could not read the manifest of $DIGEST"
+	fi
+	hash=$(sha256_of "$work_dir/manifest")
+	if [[ "sha256:$hash" != "$DIGEST" ]]; then
+		fail "the manifest ECR returned hashes to sha256:$hash, not $DIGEST"
+	fi
+	media_type=$(jq -r '.images[0].imageManifestMediaType // ""' "$work_dir/out")
+	if [[ " $INDEX_TYPES " != *" $media_type "* ]]; then
+		fail "$DIGEST is not an image index (media type $(printf '%q' "$media_type"))"
+	fi
+	if ! json_type=$(jq -r '.mediaType // ""' "$work_dir/manifest"); then
+		fail "the manifest of $DIGEST is not JSON"
+	fi
+	if [[ -n "$json_type" && "$json_type" != "$media_type" ]]; then
+		fail "the manifest says media type $json_type, ECR says $media_type"
+	fi
+	ok "$DIGEST is an image index ($media_type)"
+}
+
+# --- commands ----------------------------------------------------------------------------------------------------
+
+cmd_login() {
+	local rc=0
+	parse_repo check-region
+	require_retries
+	make_work_dir
+	# The password goes straight from aws into docker; neither command's output is printed unless it fails.
+	# shellcheck disable=SC2086 # AWS_TIMEOUTS is split into its flags on purpose
+	aws ecr get-login-password --region "$region" $AWS_TIMEOUTS 2>"$work_dir/err" |
+		docker login --username AWS --password-stdin "$registry" >"$work_dir/docker" 2>&1 || rc=$?
+	if ((rc != 0)); then
+		show_error
+		sed 's/^/  /' "$work_dir/docker" >&2 || true
+		fail "could not log in to $registry (exit $rc)"
+	fi
+	ok "logged in to $registry"
+}
+
+cmd_logout() {
+	local rc=0 out
+	if [[ -z "${IMAGE_REPO:-}" ]]; then
+		echo "nothing to log out of (no image repo)"
+		return 0
+	fi
+	parse_repo
+	# Prints "Removing login credentials for ..." and succeeds, even when there was no login.
+	out=$(docker logout "$registry" 2>&1) || rc=$?
+	echo "$out"
+	if ((rc != 0)); then
+		fail "docker logout $registry failed (exit $rc)"
+	fi
+}
+
+# Checks the pushed image: it is the index the digest names, with exactly linux/amd64 and linux/arm64 images (plus
+# their attestations), the build put VERSION into both binaries, and the digest carries the expected testing tag and
+# no tag of the other mode.
+cmd_check_build() {
+	local entries arch
+	parse_repo check-region
+	require_retries
+	require_practice
+	check_staging_repo_name "$repo_name" || exit 1
+	require_digest
+	require VERSION TESTING_TAG ROOTFS GITHUB_OUTPUT
+	if [[ ! "$VERSION" =~ $VERSION_RE ]]; then
+		fail "VERSION $(printf '%q' "$VERSION") is not X.Y.Z"
+	fi
+	if [[ "$PRACTICE" == true && ! "$TESTING_TAG" =~ ^rehearsal-[0-9]+-testing$ ]]; then
+		fail "practice run, but TESTING_TAG $(printf '%q' "$TESTING_TAG") is not rehearsal-<run id>-testing"
+	fi
+	if [[ "$PRACTICE" == false && "$TESTING_TAG" != "$VERSION-testing" ]]; then
+		fail "real run, but TESTING_TAG $(printf '%q' "$TESTING_TAG") is not $VERSION-testing"
+	fi
+	make_work_dir
+
+	read_manifest
+	read_digest_tags
+	# First, so check_mode_separation only ever names a tag that is on this digest.
+	check_testing_tag
+	check_mode_separation
+
+	check_platforms "$work_dir/manifest" "$DIGEST" || exit 1
+
+	# Nothing here ties ROOTFS to DIGEST: this relies on ROOTFS being the type=local export of the same build
+	# step that pushed DIGEST (release.yml).
+	if [[ ! -d "$ROOTFS" ]]; then
+		fail "the build's local copy $ROOTFS is missing"
+	fi
+	entries=$(find "$ROOTFS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')
+	if [[ "$entries" != "linux_amd64 linux_arm64 " ]]; then
+		fail "expected exactly linux_amd64/ and linux_arm64/ in $ROOTFS, found: ${entries:-nothing}"
+	fi
+	for arch in amd64 arm64; do
+		check_binary "$arch" "$ROOTFS/linux_$arch/$BINARY"
+	done
+
+	echo "digest=$DIGEST" >>"$GITHUB_OUTPUT"
+	ok "checked $IMAGE_REPO@$DIGEST"
+}
+
+# check_binary <arch> <path> : the binary was built for linux/<arch> without cgo and with VERSION stamped in.
+check_binary() {
+	local arch=$1 path=$2 info ldflags count name setting
+	local build=$'\tbuild\t' # how `go version -m` starts a build setting line
+	if [[ ! -f "$path" || -L "$path" ]]; then
+		fail "linux_$arch has no regular file at $BINARY"
+	fi
+	if ! info=$(go version -m "$path" 2>&1); then
+		printf '%s\n' "$info" | head -5 >&2 || true
+		fail "go version -m failed for the $arch binary"
+	fi
+	for setting in "GOOS=linux" "GOARCH=$arch" "CGO_ENABLED=0"; do
+		count=$(printf '%s\n' "$info" | grep -cxF "$build$setting" || true)
+		if [[ "$count" != 1 ]]; then
+			fail "the $arch binary wasn't built with $setting"
+		fi
+	done
+	count=$(printf '%s\n' "$info" | grep -cF "$build-ldflags=" || true)
+	if [[ "$count" != 1 ]]; then
+		fail "the $arch binary has $count -ldflags build settings, expected 1"
+	fi
+	ldflags=$(printf '%s\n' "$info" | grep -F "$build-ldflags=")
+	ldflags=${ldflags#"$build"-ldflags=}
+	if [[ "$ldflags" == \"*\" ]]; then
+		ldflags=${ldflags#\"}
+		ldflags=${ldflags%\"}
+	fi
+	for name in Version ProviderVersion; do
+		# Exactly one -X per name: the Go linker uses the last one.
+		if [[ " $ldflags " != *" -X '$MODULE/server.$name=$VERSION' "* ||
+			"${ldflags#*"$MODULE/server.$name="}" == *"$MODULE/server.$name="* ]]; then
+			fail "the $arch binary's server.$name isn't $VERSION (ldflags: $ldflags)"
+		fi
+	done
+	ok "$arch binary: linux/$arch, no cgo, version $VERSION"
+}
+
+# --- main --------------------------------------------------------------------------------------------------------
+
+case "${1:-}" in
+no-env-credentials) cmd_no_env_credentials ;;
+login) cmd_login ;;
+logout) cmd_logout ;;
+check-build) cmd_check_build ;;
+*)
+	echo "usage: $0 no-env-credentials | login | logout | check-build" >&2
+	exit 2
+	;;
+esac

@@ -91,6 +91,12 @@ config changes are needed as long as the app calls `dotenv.config()` (or uses
 ## Notes
 
 - Individual secret files are still written (backward compatible).
-- `subPath` mounts do not live-update on secret rotation. Restart the pod to
-  pick up new values.
+- With [rotation](README.md#rotation) enabled, `.env` is checked on every poll. It is only
+  written when its content changed, and it is replaced atomically (temp file and
+  rename), so a reader never sees an empty or partial file.
+- A `subPath` mount does not live-update on secret rotation: the rename gives the
+  file a new inode, and the container stays bound to the old one. Restart the
+  container to pick up new values. To follow rotation without a restart, mount the
+  whole volume as a directory and re-read `.env` from there.
+- Lines are sorted by key.
 - The `.env` file is written with `0644` permissions.

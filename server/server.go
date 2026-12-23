@@ -8,10 +8,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +50,9 @@ const (
 	usePodIdentityAttrib       = "usePodIdentity"                // The attribute used to indicate use Pod Identity for auth
 	preferredAddressTypeAttrib = "preferredAddressType"          // The attribute used to indicate IP address preference (IPv4 or IPv6) for network connections. It controls whether connecting to the Pod Identity Agent IPv4 or IPv6 endpoint.
 	roleArnAnnotation          = "eks.amazonaws.com/role-arn"
+
+	dotEnvFileName             = ".env"
+	dotEnvFileMode os.FileMode = 0644
 )
 
 // ProviderVersion is injected at build time from the Makefile.
@@ -376,12 +382,50 @@ func (s *CSIDriverProviderServer) getRegionFromNode(ctx context.Context, namespa
 }
 
 // Private helper to write a .env file containing all secrets as KEY=VALUE pairs.
+//
+// This runs on every mount call, including each rotation poll, so an unchanged
+// file is left alone. A changed file is written to a temp file and renamed into
+// place, like writeFile does, so readers never see an empty or partial file.
+//
+// The rename gives the file a new inode. A container that mounts .env through a
+// subPath stays bound to the old inode, and sees the new content only after it
+// restarts.
 func (s *CSIDriverProviderServer) writeDotEnv(mountDir string, secrets []*provider.SecretValue) error {
-	var lines []string
-	for _, secret := range secrets {
-		lines = append(lines, fmt.Sprintf("%s=%s", secret.Descriptor.GetFileName(), secret.Value))
+	// Secrets arrive grouped by type in random (map) order. Sort them so that
+	// the same secrets always produce the same content.
+	sorted := slices.Clone(secrets)
+	slices.SortStableFunc(sorted, func(a, b *provider.SecretValue) int {
+		return strings.Compare(a.Descriptor.GetFileName(), b.Descriptor.GetFileName())
+	})
+
+	var content bytes.Buffer
+	for _, secret := range sorted {
+		fmt.Fprintf(&content, "%s=%s\n", secret.Descriptor.GetFileName(), secret.Value)
 	}
-	return os.WriteFile(mountDir+"/.env", []byte(strings.Join(lines, "\n")+"\n"), 0644)
+
+	path := filepath.Join(mountDir, dotEnvFileName)
+	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, content.Bytes()) {
+		return nil
+	}
+
+	tmpFile, err := os.CreateTemp(mountDir, dotEnvFileName+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmpFile.Name()) // Cleanup on fail
+	defer tmpFile.Close()           // Don't leak file descriptors
+
+	if err := tmpFile.Chmod(dotEnvFileMode); err != nil {
+		return err
+	}
+	if _, err := tmpFile.Write(content.Bytes()); err != nil {
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil { // Make sure to flush to disk
+		return err
+	}
+
+	return os.Rename(tmpFile.Name(), path)
 }
 
 // Private helper to write a new secret or perform an update on a previously mounted secret.

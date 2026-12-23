@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -3063,4 +3064,183 @@ func TestDotEnvFile(t *testing.T) {
 	if !strings.Contains(got, "OTHER_SECRET=anothersecret") {
 		t.Errorf(".env missing OTHER_SECRET, got:\n%s", got)
 	}
+}
+
+// dotEnvSecrets builds secrets from alternating name, value arguments.
+func dotEnvSecrets(namesAndValues ...string) (secrets []*provider.SecretValue) {
+	for i := 0; i < len(namesAndValues); i += 2 {
+		secrets = append(secrets, &provider.SecretValue{
+			Descriptor: provider.SecretDescriptor{ObjectName: namesAndValues[i]},
+			Value:      []byte(namesAndValues[i+1]),
+		})
+	}
+	return secrets
+}
+
+func writeDotEnvForTest(t *testing.T, dir string, secrets []*provider.SecretValue) os.FileInfo {
+	t.Helper()
+	if err := (&CSIDriverProviderServer{}).writeDotEnv(dir, secrets); err != nil {
+		t.Fatalf("writeDotEnv failed: %s", err)
+	}
+	info, err := os.Stat(filepath.Join(dir, ".env"))
+	if err != nil {
+		t.Fatalf("Failed to stat .env: %s", err)
+	}
+	return info
+}
+
+func assertDotEnv(t *testing.T, dir, want string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(dir, ".env"))
+	if err != nil {
+		t.Fatalf("Failed to read .env: %s", err)
+	}
+	if string(got) != want {
+		t.Errorf("Unexpected .env content, got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// assertDirNames checks the full directory listing, so a leftover temp file fails the test.
+func assertDirNames(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("Failed to read dir: %s", err)
+	}
+	var got []string
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("Unexpected files in mount dir: got %v, want %v", got, want)
+	}
+}
+
+func TestWriteDotEnvContentAndMode(t *testing.T) {
+	dir := t.TempDir()
+	info := writeDotEnvForTest(t, dir, dotEnvSecrets("B", "2", "A", "1"))
+
+	assertDotEnv(t, dir, "A=1\nB=2\n")
+	assertDirNames(t, dir, ".env")
+	if info.Mode().Perm() != 0644 {
+		t.Errorf("Expected mode 0644, got %o", info.Mode().Perm())
+	}
+}
+
+// Secrets are grouped by type in a map, so their order differs between mounts.
+// That alone must not count as a change.
+func TestWriteDotEnvSkipsUnchangedContent(t *testing.T) {
+	dir := t.TempDir()
+	before := writeDotEnvForTest(t, dir, dotEnvSecrets("A", "1", "B", "2"))
+
+	// Backdate the file so that any write is visible in its modification time.
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(filepath.Join(dir, ".env"), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	after := writeDotEnvForTest(t, dir, dotEnvSecrets("B", "2", "A", "1"))
+	if !os.SameFile(before, after) {
+		t.Error("Unchanged .env was replaced")
+	}
+	if !after.ModTime().Equal(old) {
+		t.Error("Unchanged .env was written to")
+	}
+}
+
+// A reader that opened .env before a change must keep seeing the complete old
+// content. This is also what a container with a subPath mount sees until it restarts.
+func TestWriteDotEnvReplacesAtomically(t *testing.T) {
+	dir := t.TempDir()
+	before := writeDotEnvForTest(t, dir, dotEnvSecrets("A", "old-value"))
+
+	reader, err := os.Open(filepath.Join(dir, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	after := writeDotEnvForTest(t, dir, dotEnvSecrets("A", "new"))
+	if os.SameFile(before, after) {
+		t.Error("Changed .env was rewritten in place instead of replaced")
+	}
+	assertDotEnv(t, dir, "A=new\n")
+	assertDirNames(t, dir, ".env")
+
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "A=old-value\n" {
+		t.Errorf("Open reader saw a modified file: %q", got)
+	}
+}
+
+func TestWriteDotEnvCleansUpOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	// A directory at the target path makes the rename fail.
+	if err := os.Mkdir(filepath.Join(dir, ".env"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := (&CSIDriverProviderServer{}).writeDotEnv(dir, dotEnvSecrets("A", "1"))
+	if err == nil {
+		t.Fatal("Expected an error when .env cannot be replaced")
+	}
+	assertDirNames(t, dir, ".env")
+}
+
+// Covers the rotation path through Mount: a poll with no new versions leaves
+// .env alone, and a poll with a new version replaces it.
+func TestDotEnvFileRotation(t *testing.T) {
+	dir := t.TempDir()
+	var versions []*v1alpha1.ObjectVersion
+
+	// Mounts with the given secret as the current one in Secrets Manager.
+	mount := func(version, value string) os.FileInfo {
+		t.Helper()
+		tst := testCase{
+			attributes: stdAttributes,
+			mountObjs: []map[string]interface{}{
+				{"objectName": "MY_SECRET", "objectType": "secretsmanager"},
+				{"objectName": "MY_PARAM", "objectType": "ssmparameter"},
+			},
+			ssmRsp: []*ssm.GetParametersOutput{{Parameters: []ssmtypes.Parameter{
+				{Name: aws.String("MY_PARAM"), Value: aws.String("p1"), Version: 1},
+			}}},
+			gsvRsp: []*secretsmanager.GetSecretValueOutput{
+				{SecretString: aws.String(value), VersionId: aws.String(version)},
+			},
+			descRsp: []*secretsmanager.DescribeSecretOutput{
+				{VersionIdsToStages: map[string][]string{version: {"AWSCURRENT"}}},
+			},
+			perms: "420",
+		}
+		svr := newServerWithMocks(&tst, false, nil)
+		rsp, err := svr.Mount(context.Background(), buildMountReq(t, dir, tst, versions))
+		if err != nil {
+			t.Fatalf("Mount failed: %s", err)
+		}
+		versions = rsp.ObjectVersion
+		info, err := os.Stat(filepath.Join(dir, ".env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+
+	first := mount("1", "s1")
+	assertDotEnv(t, dir, "MY_PARAM=p1\nMY_SECRET=s1\n")
+
+	unchanged := mount("1", "s1")
+	if !os.SameFile(first, unchanged) || !unchanged.ModTime().Equal(first.ModTime()) {
+		t.Error(".env was written although no secret changed")
+	}
+
+	rotated := mount("2", "s2")
+	if os.SameFile(first, rotated) {
+		t.Error(".env was rewritten in place instead of replaced")
+	}
+	assertDotEnv(t, dir, "MY_PARAM=p1\nMY_SECRET=s2\n")
+	assertDirNames(t, dir, ".env", "MY_PARAM", "MY_SECRET")
 }

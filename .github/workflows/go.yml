@@ -14,7 +14,6 @@ permissions:
 
 jobs:
   build:
-    if: false
     runs-on: ubuntu-latest
 
     steps:
@@ -77,7 +76,9 @@ jobs:
       - name: Helm lint
         run: helm lint charts/*
 
+      # Needs the upstream repo's Codecov setup, so it is skipped in forks.
       - name: Codecov
+        if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2
         with:
           fail_ci_if_error: true

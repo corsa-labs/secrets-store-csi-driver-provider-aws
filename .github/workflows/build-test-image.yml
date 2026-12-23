@@ -14,9 +14,11 @@ permissions:
 jobs:
   build-docker:
     name: Build Docker Image
+    # Upstream only: a fork must not push test images. Skipping this job also skips integration-tests.
     if: |
-      github.event_name != 'pull_request_target' ||
-      github.event.label.name == 'safe-to-test'
+      github.repository == 'aws/secrets-store-csi-driver-provider-aws' &&
+      (github.event_name != 'pull_request_target' ||
+      github.event.label.name == 'safe-to-test')
     permissions:
       contents: read
       packages: write

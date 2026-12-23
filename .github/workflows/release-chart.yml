@@ -13,6 +13,8 @@ jobs:
       contents: read
       id-token: write
   extract-image-info:
+    # Upstream only: skipping this job also skips the checks and the release that need it.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     runs-on: ubuntu-latest
     outputs:
       imageRepo: ${{ steps.extract.outputs.imageRepo }}
@@ -77,6 +79,7 @@ jobs:
       POD_IDENTITY_ROLE_ARN: ${{ secrets.POD_IDENTITY_ROLE_ARN }}
   release:
     needs: [unit-test, integration-tests, check-image-public]
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     permissions:
       contents: write
     environment: prod

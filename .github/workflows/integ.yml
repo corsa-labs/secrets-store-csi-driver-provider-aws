@@ -52,6 +52,8 @@ permissions:
 jobs:
   integration-tests:
     name: Run Integration Tests
+    # Upstream only: creates EKS clusters in the upstream project's AWS account.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     permissions:
       id-token: write
       contents: read

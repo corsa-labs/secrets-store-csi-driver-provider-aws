@@ -11,6 +11,8 @@ concurrency:
 
 jobs:
   review:
+    # Only the upstream repo has the reviewer's AWS role and GitHub App.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     runs-on: ubuntu-latest
     environment: code-review
     permissions:
